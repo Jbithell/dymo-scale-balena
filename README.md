@@ -37,6 +37,14 @@ This project works with DYMO M-Series Digital Mailing Scales that feature a USB 
 | MQTT\_USER | *(None)* | MQTT Username (Optional) |
 | MQTT\_PASS | *(None)* | MQTT Password (Optional) |
 | ENABLE\_BUTTONS | false | Set to true to enable GPIO buttons |
+| DATA\_TIMEOUT | 5 | Seconds without data before the scale is reported Offline |
+
+## **How it works / reliability notes**
+
+* The scale is read through the kernel's HID driver (`/dev/hidraw*`), not raw libusb. When the scale switches itself off (M-Series scales always auto-off after about 3 minutes of inactivity; this cannot be disabled) the device simply disappears and is picked up again within a second of being switched back on.
+* All state is republished whenever the MQTT connection is re-established, so a Wi-Fi or broker blip cannot leave Home Assistant showing stale values. The bridge also starts fine if the broker is not reachable at boot.
+* `MQTT_BROKER` should be an IP address or a DNS name. `.local` (mDNS) names generally do **not** resolve inside the container.
+* Tests: `cd scale-bridge && python3 -m unittest discover -s tests`
 
 ### **Option 2: Docker / Docker Compose**
 
@@ -45,7 +53,7 @@ You can run this container on any Linux machine with USB access.
 version: '2'  
 services:  
   dymo-bridge:  
-    build: .  
+    build: ./scale-bridge  
     privileged: true \# Required for USB access  
     network\_mode: host  
     environment:  
