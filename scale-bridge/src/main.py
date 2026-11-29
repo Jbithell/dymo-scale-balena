@@ -1,12 +1,20 @@
-import usb.core
-import usb.util
-import paho.mqtt.client as mqtt
-import time
+"""Dymo USB scale -> MQTT bridge.
+
+The scale is a standard USB HID "weighing device" (usage page 0x8D). We read
+it through the kernel's own HID driver via /dev/hidraw* rather than detaching
+the kernel driver and talking raw USB: the kernel then owns enumeration,
+polling and error recovery, and a scale that powers off simply makes the
+hidraw node disappear.
+"""
+import glob
 import json
-import sys
-import signal
 import os
-import glob as globmod
+import select
+import signal
+import stat
+import time
+
+import paho.mqtt.client as mqtt
 
 # --- CONFIGURATION ---
 MQTT_BROKER = os.getenv('MQTT_BROKER', 'homeassistant.local')
@@ -14,36 +22,41 @@ MQTT_PORT = int(os.getenv('MQTT_PORT', 1883))
 MQTT_USER = os.getenv('MQTT_USER', None)
 MQTT_PASS = os.getenv('MQTT_PASS', None)
 
-# GPIO Configuration
 ENABLE_BUTTONS = os.getenv('ENABLE_BUTTONS', 'false').lower() == 'true'
 BUTTON_MAP = {17: "Button 1", 27: "Button 2"}
 BUTTON_DEBOUNCE = 0.05
 VENDOR_ID = 0x0922
 
-# Watchdog: How long (seconds) to wait for data before marking "Offline"
-DATA_TIMEOUT = 5.0
+# How long (seconds) without a report before the scale is marked "Offline"
+DATA_TIMEOUT = float(os.getenv('DATA_TIMEOUT', 5.0))
+# How often (seconds) to look for the scale while it is switched off
+SCAN_INTERVAL = float(os.getenv('SCAN_INTERVAL', 1.0))
 
-# Mappings
+SYSFS_HIDRAW = '/sys/class/hidraw'
+NODE_DIR = '/run/dymo'
+
+# HID Point-of-Sale "Scale Status" usage values
 STATUS_MAP = {
     1: "Fault",
-    2: "Zeroing",
+    2: "Stable at Zero",
     3: "In Motion",
     4: "Stable",
     5: "Under Zero",
-    6: "Overload"
+    6: "Overload",
+    7: "Requires Calibration",
+    8: "Requires Re-zeroing",
 }
 
-UNIT_MAP = {
-    2: "g",
-    11: "oz",
-    12: "lb",
-    3: "kg"
-}
+UNIT_MAP = {2: "g", 3: "kg", 11: "oz", 12: "lb"}
+GRAMS_PER_UNIT = {2: 1.0, 3: 1000.0, 11: 28.3495, 12: 453.592}
 
-# --- GLOBALS ---
-device = None
-endpoint = None
-mqtt_client = None
+TOPIC_BRIDGE_STATUS = "dymo/bridge/status"
+TOPIC_SCALE_STATUS = "dymo/scale/status"
+TOPIC_WEIGHT = "dymo/scale/weight"
+TOPIC_UNIT = "dymo/scale/unit"
+
+OFFLINE_PAYLOAD = json.dumps({"weight": 0, "status": "Offline"})
+
 running = True
 active_buttons = []
 GPIO_AVAILABLE = False
@@ -51,442 +64,413 @@ GPIO_AVAILABLE = False
 try:
     from gpiozero import Button
     GPIO_AVAILABLE = True
-except ImportError:
+except Exception:
     pass
 
-TOPIC_BRIDGE_STATUS = "dymo/bridge/status"
-TOPIC_SCALE_STATUS = "dymo/scale/status"
 
-def disable_usb_autosuspend():
-    """Disable USB autosuspend globally to prevent kernel from sleeping USB devices."""
-    try:
-        with open('/sys/module/usbcore/parameters/autosuspend', 'w') as f:
-            f.write('-1')
-    except Exception as e:
-        print(f"Warning: Could not disable USB autosuspend: {e}")
+def log(msg):
+    print(msg, flush=True)
 
-def disable_device_autosuspend(dev):
-    """Disable autosuspend for a specific USB device."""
-    try:
-        bus = dev.bus
-        addr = dev.address
-        # Find the sysfs path for this device
-        pattern = f'/sys/bus/usb/devices/*'
-        for path in globmod.glob(pattern):
-            try:
-                with open(f'{path}/busnum', 'r') as f:
-                    if int(f.read().strip()) != bus:
-                        continue
-                with open(f'{path}/devnum', 'r') as f:
-                    if int(f.read().strip()) != addr:
-                        continue
-                # Found the device, disable autosuspend
-                power_path = f'{path}/power/autosuspend'
-                if os.path.exists(power_path):
-                    with open(power_path, 'w') as f:
-                        f.write('-1')
-                control_path = f'{path}/power/control'
-                if os.path.exists(control_path):
-                    with open(control_path, 'w') as f:
-                        f.write('on')
-                return
-            except (ValueError, IOError):
-                continue
-    except Exception as e:
-        print(f"Warning: Could not disable device autosuspend: {e}")
-
-def reset_usb_device(dev):
-    """Attempt a USB device reset to recover from stuck state."""
-    try:
-        dev.reset()
-        return True
-    except Exception:
-        pass
-    return False
-
-def reset_usb_bus():
-    """Reset USB bus controllers via sysfs as last resort."""
-    try:
-        controllers = globmod.glob('/sys/bus/usb/devices/usb*')
-        for ctrl in controllers:
-            auth_path = f'{ctrl}/authorized'
-            if os.path.exists(auth_path):
-                with open(auth_path, 'w') as f:
-                    f.write('0')
-                time.sleep(0.5)
-                with open(auth_path, 'w') as f:
-                    f.write('1')
-        time.sleep(0.5)
-        print("USB bus reset")
-        return True
-    except Exception as e:
-        print(f"USB bus reset failed: {e}")
-        return False
 
 def signal_handler(sig, frame):
     global running
-    print("Stopping...")
+    log("Stopping...")
     running = False
 
-# --- DISCOVERY LOGIC ---
-def publish_discovery(client):
-    uuid = os.getenv('BALENA_DEVICE_UUID', 'local')
-    device_info = {
-        "identifiers": [f"dymo_balena_{uuid}"],
-        "name": "Dymo M2 Scale",
-        "manufacturer": "Dymo",
-        "model": "Balena Bridge",
-        "sw_version": "2.3"
-    }
 
-    # 1. Bridge Status
-    topic_bridge = f"homeassistant/binary_sensor/dymo_bridge_{uuid}/config"
-    payload_bridge = {
-        "name": "Dymo Bridge Status",
-        "state_topic": TOPIC_BRIDGE_STATUS,
-        "unique_id": f"dymo_bridge_{uuid}",
-        "device_class": "connectivity",
-        "payload_on": "online",
-        "payload_off": "offline",
-        "device": device_info
-    }
-    client.publish(topic_bridge, json.dumps(payload_bridge), retain=True)
-    time.sleep(0.1)
+# --- REPORT PARSING ---
 
-    # 2. Scale Weight
-    topic_scale = f"homeassistant/sensor/dymo_weight_{uuid}/config"
-    payload_scale = {
-        "name": "Shipping Scale",
-        "state_topic": "dymo/scale/weight",
-        "availability": [
-            {"topic": TOPIC_BRIDGE_STATUS},
-            {"topic": TOPIC_SCALE_STATUS}
-        ],
-        "availability_mode": "all",
-        "unit_of_measurement": "g",
-        "state_class": "measurement",  # Enables long-term statistics
-        "icon": "mdi:scale-balance",
-        "unique_id": f"dymo_scale_{uuid}",
-        "device": device_info,
-        "value_template": "{{ value_json.weight }}",
-        "json_attributes_topic": "dymo/scale/weight"
-    }
-    client.publish(topic_scale, json.dumps(payload_scale), retain=True)
-    time.sleep(0.1)
+def parse_report(data):
+    """Decode a scale report into (status, unit_code, grams), or None.
 
-    # 3. Scale Display Unit (Forced New Entity)
-    topic_unit = f"homeassistant/sensor/dymo_unit_text_{uuid}/config"
-    payload_unit = {
-        "name": "Unit",
-        "state_topic": "dymo/scale/unit",
-        "availability": [
-            {"topic": TOPIC_BRIDGE_STATUS},
-            {"topic": TOPIC_SCALE_STATUS}
-        ],
-        "availability_mode": "all",
-        "icon": "mdi:ruler-square",
-        "unique_id": f"dymo_unit_text_{uuid}",
-        "device": device_info
-    }
-    client.publish(topic_unit, json.dumps(payload_unit), retain=True)
-    time.sleep(0.1)
-
-    # 4. Scale Status Text (Forced New Entity)
-    topic_status = f"homeassistant/sensor/dymo_status_text_{uuid}/config"
-    payload_status = {
-        "name": "Status",
-        "state_topic": "dymo/scale/weight",
-        "availability": [
-            {"topic": TOPIC_BRIDGE_STATUS}
-        ],
-        "availability_mode": "all",
-        "icon": "mdi:information-outline",
-        "unique_id": f"dymo_status_text_{uuid}",
-        "device": device_info,
-        "value_template": "{{ value_json.status }}"
-    }
-    client.publish(topic_status, json.dumps(payload_status), retain=True)
-    time.sleep(0.1)
-
-    # 5. Buttons
-    if GPIO_AVAILABLE and ENABLE_BUTTONS:
-        for pin, name in BUTTON_MAP.items():
-            safe_id = name.lower().replace(" ", "_")
-            topic_btn = f"homeassistant/binary_sensor/dymo_btn_{safe_id}_{uuid}/config"
-            payload_btn = {
-                "name": f"Dymo {name}",
-                "state_topic": f"dymo/scale/button/{safe_id}",
-                "unique_id": f"dymo_btn_{pin}_{uuid}",
-                "availability_topic": TOPIC_BRIDGE_STATUS,
-                "device_class": "connectivity", 
-                "payload_on": "ON",
-                "payload_off": "OFF",
-                "device": device_info
-            }
-            client.publish(topic_btn, json.dumps(payload_btn), retain=True)
-            time.sleep(0.1)
-            
-    print("Discovery Config Published (v2.3)")
-
-# --- MQTT CONNECTION ---
-
-def on_connect(client, userdata, flags, rc):
-    print(f"Connected to MQTT Broker (RC: {rc})")
-    client.publish(TOPIC_BRIDGE_STATUS, "online", retain=True)
-    # Listen for HA restarts
-    client.subscribe("homeassistant/status")
-    publish_discovery(client)
-
-def on_message(client, userdata, msg):
-    if msg.topic == "homeassistant/status":
-        payload = msg.payload.decode()
-        if payload == "online":
-            print("Home Assistant Online - Resending Discovery")
-            publish_discovery(client)
-
-def connect_mqtt():
-    client_id = f"dymo_{os.getenv('BALENA_DEVICE_UUID', 'local')[:7]}"
-    client = mqtt.Client(client_id=client_id)
-    if MQTT_USER:
-        client.username_pw_set(MQTT_USER, MQTT_PASS)
-    
-    # Last Will
-    client.will_set(TOPIC_BRIDGE_STATUS, "offline", retain=True)
-    
-    client.on_connect = on_connect
-    client.on_message = on_message
-    
-    try:
-        client.connect(MQTT_BROKER, MQTT_PORT, 60)
-        client.loop_start()
-        return client
-    except Exception as e:
-        print(f"Failed to connect to MQTT: {e}")
+    Layout: [report id, status, unit, exponent (signed), weight lo, weight hi].
+    Some firmware omits the leading report id, shifting everything by one.
+    """
+    if len(data) >= 6 and data[2] in GRAMS_PER_UNIT:
+        base = 1
+    elif len(data) >= 5 and data[1] in GRAMS_PER_UNIT:
+        base = 0
+    else:
         return None
 
-def setup_scale():
-    global device, endpoint
-    try:
-        device = usb.core.find(idVendor=VENDOR_ID)
-    except Exception:
-        device = None
+    status = data[base]
+    unit_code = data[base + 1]
+    exponent = data[base + 2]
+    if exponent > 127:
+        exponent -= 256
+    raw = data[base + 3] | (data[base + 4] << 8)
 
-    if device is None: return False
+    grams = round(raw * (10 ** exponent) * GRAMS_PER_UNIT[unit_code], 1)
+    if status == 5:
+        grams = -abs(grams)
+    return status, unit_code, grams
 
-    print(f"Scale found: {device.idVendor:04x}:{device.idProduct:04x}")
-    disable_device_autosuspend(device)
 
-    if device.is_kernel_driver_active(0):
+# --- HIDRAW ACCESS ---
+
+def find_scale():
+    """Return (name, (major, minor)) of the scale's hidraw node, or None."""
+    for path in sorted(glob.glob(os.path.join(SYSFS_HIDRAW, 'hidraw*'))):
         try:
-            device.detach_kernel_driver(0)
-        except usb.core.USBError:
-            pass
+            with open(os.path.join(path, 'device', 'uevent')) as f:
+                uevent = f.read()
+            with open(os.path.join(path, 'dev')) as f:
+                major, minor = f.read().strip().split(':')
+        except (OSError, ValueError):
+            continue  # device vanished mid-scan
+        for line in uevent.splitlines():
+            # HID_ID=<bus>:<vendor>:<product>, e.g. 0003:00000922:00008003
+            if line.startswith('HID_ID='):
+                parts = line[7:].split(':')
+                try:
+                    if len(parts) == 3 and int(parts[1], 16) == VENDOR_ID:
+                        return os.path.basename(path), (int(major), int(minor))
+                except ValueError:
+                    pass
+    return None
 
+
+def open_scale(name, devnum):
+    """Open the hidraw node non-blocking and return its file descriptor.
+
+    Prefers /dev/<name>; if the container's /dev has no (or a stale) node,
+    creates our own from the major:minor the kernel reports in sysfs.
+    """
+    wanted = os.makedev(*devnum)
+    path = os.path.join('/dev', name)
     try:
-        device.set_configuration()
-    except usb.core.USBError:
-        pass
+        st = os.stat(path)
+        usable = stat.S_ISCHR(st.st_mode) and st.st_rdev == wanted
+    except OSError:
+        usable = False
 
-    cfg = device.get_active_configuration()
-    intf = cfg[(0,0)]
+    if not usable:
+        os.makedirs(NODE_DIR, exist_ok=True)
+        path = os.path.join(NODE_DIR, name)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        os.mknod(path, 0o600 | stat.S_IFCHR, wanted)
 
-    endpoint = usb.util.find_descriptor(
-        intf,
-        custom_match=lambda e: \
-            usb.util.endpoint_direction(e.bEndpointAddress) == \
-            usb.util.ENDPOINT_IN
-    )
-    return True if endpoint else False
+    return os.open(path, os.O_RDONLY | os.O_NONBLOCK)
 
-# GPIO Callbacks
-def on_button_press(btn):
-    pin = btn.pin.number
-    name = BUTTON_MAP.get(pin, f"Button {pin}")
-    safe_id = name.lower().replace(" ", "_")
-    topic = f"dymo/scale/button/{safe_id}"
-    if mqtt_client: mqtt_client.publish(topic, "ON", retain=False)
 
-def on_button_release(btn):
-    pin = btn.pin.number
-    name = BUTTON_MAP.get(pin, f"Button {pin}")
-    safe_id = name.lower().replace(" ", "_")
-    topic = f"dymo/scale/button/{safe_id}"
-    if mqtt_client: mqtt_client.publish(topic, "OFF", retain=False)
+def read_latest(fd, timeout):
+    """Wait up to `timeout` seconds; return the newest queued report, or None.
 
-def setup_buttons():
-    if not GPIO_AVAILABLE or not ENABLE_BUTTONS: return
-    global active_buttons
-    print("Initializing buttons...")
+    The kernel queues reports, so drain the queue and keep only the last one
+    to avoid acting on stale readings. Raises OSError if the device has gone.
+    """
+    ready, _, _ = select.select([fd], [], [], timeout)
+    if not ready:
+        return None
+    latest = None
+    while True:
+        try:
+            chunk = os.read(fd, 64)
+        except BlockingIOError:
+            break
+        if not chunk:
+            raise OSError("hidraw device closed")
+        latest = chunk
+    return latest
+
+
+# --- MQTT ---
+
+class Bridge:
+    """MQTT wrapper that remembers the last value of every state topic and
+    republishes all of it whenever the broker (re)connects, so messages
+    dropped during a Wi-Fi/broker outage can't leave Home Assistant stale."""
+
+    def __init__(self):
+        self.uuid = os.getenv('BALENA_DEVICE_UUID', 'local')
+        self.state = {}
+        try:
+            self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                                      client_id=f"dymo_{self.uuid[:7]}")
+        except AttributeError:  # paho-mqtt 1.x
+            self.client = mqtt.Client(client_id=f"dymo_{self.uuid[:7]}")
+        if MQTT_USER:
+            self.client.username_pw_set(MQTT_USER, MQTT_PASS)
+        self.client.will_set(TOPIC_BRIDGE_STATUS, "offline", qos=1, retain=True)
+        self.client.reconnect_delay_set(min_delay=1, max_delay=30)
+        self.client.on_connect = self.on_connect
+        self.client.on_disconnect = self.on_disconnect
+        self.client.on_message = self.on_message
+
+    def start(self):
+        # connect_async + loop_start retries forever in the background, so a
+        # broker that is down (or Wi-Fi not yet up) at boot is not fatal.
+        self.client.connect_async(MQTT_BROKER, MQTT_PORT, 60)
+        self.client.loop_start()
+
+    def stop(self):
+        try:
+            self.set_state(TOPIC_SCALE_STATUS, "offline")
+            info = self.client.publish(TOPIC_BRIDGE_STATUS, "offline", qos=1, retain=True)
+            info.wait_for_publish(timeout=2)
+        except Exception:
+            pass
+        self.client.disconnect()
+        self.client.loop_stop()
+
+    def set_state(self, topic, payload):
+        """Publish a retained state value and remember it for reconnects."""
+        self.state[topic] = payload
+        self.client.publish(topic, payload, qos=1, retain=True)
+
+    def publish_event(self, topic, payload):
+        self.client.publish(topic, payload, qos=1, retain=False)
+
+    def on_connect(self, client, userdata, flags, rc, properties=None):
+        failed = rc.is_failure if hasattr(rc, 'is_failure') else rc != 0
+        if failed:
+            log(f"MQTT connection refused: {rc}")
+            return
+        log(f"Connected to MQTT broker {MQTT_BROKER}:{MQTT_PORT}")
+        client.subscribe("homeassistant/status")
+        self.resync()
+
+    def on_disconnect(self, client, userdata, *args):
+        log("MQTT disconnected - will retry")
+
+    def on_message(self, client, userdata, msg):
+        if msg.topic == "homeassistant/status" and msg.payload == b"online":
+            log("Home Assistant online - resending discovery")
+            self.resync()
+
+    def resync(self):
+        self.client.publish(TOPIC_BRIDGE_STATUS, "online", qos=1, retain=True)
+        self.publish_discovery()
+        for topic, payload in list(self.state.items()):
+            self.client.publish(topic, payload, qos=1, retain=True)
+
+    def publish_discovery(self):
+        uuid = self.uuid
+        device_info = {
+            "identifiers": [f"dymo_balena_{uuid}"],
+            "name": "Dymo M2 Scale",
+            "manufacturer": "Dymo",
+            "model": "Balena Bridge",
+            "sw_version": "3.0",
+        }
+        scale_availability = {
+            "availability": [{"topic": TOPIC_BRIDGE_STATUS}, {"topic": TOPIC_SCALE_STATUS}],
+            "availability_mode": "all",
+        }
+        configs = {
+            f"homeassistant/binary_sensor/dymo_bridge_{uuid}/config": {
+                "name": "Dymo Bridge Status",
+                "state_topic": TOPIC_BRIDGE_STATUS,
+                "unique_id": f"dymo_bridge_{uuid}",
+                "device_class": "connectivity",
+                "payload_on": "online",
+                "payload_off": "offline",
+            },
+            f"homeassistant/sensor/dymo_weight_{uuid}/config": {
+                "name": "Shipping Scale",
+                "state_topic": TOPIC_WEIGHT,
+                **scale_availability,
+                "unit_of_measurement": "g",
+                "state_class": "measurement",
+                "icon": "mdi:scale-balance",
+                "unique_id": f"dymo_scale_{uuid}",
+                "value_template": "{{ value_json.weight }}",
+                "json_attributes_topic": TOPIC_WEIGHT,
+            },
+            f"homeassistant/sensor/dymo_unit_text_{uuid}/config": {
+                "name": "Unit",
+                "state_topic": TOPIC_UNIT,
+                **scale_availability,
+                "icon": "mdi:ruler-square",
+                "unique_id": f"dymo_unit_text_{uuid}",
+            },
+            f"homeassistant/sensor/dymo_status_text_{uuid}/config": {
+                "name": "Status",
+                "state_topic": TOPIC_WEIGHT,
+                "availability": [{"topic": TOPIC_BRIDGE_STATUS}],
+                "availability_mode": "all",
+                "icon": "mdi:information-outline",
+                "unique_id": f"dymo_status_text_{uuid}",
+                "value_template": "{{ value_json.status }}",
+            },
+        }
+        if GPIO_AVAILABLE and ENABLE_BUTTONS:
+            for pin, name in BUTTON_MAP.items():
+                safe_id = name.lower().replace(" ", "_")
+                configs[f"homeassistant/binary_sensor/dymo_btn_{safe_id}_{uuid}/config"] = {
+                    "name": f"Dymo {name}",
+                    "state_topic": f"dymo/scale/button/{safe_id}",
+                    "unique_id": f"dymo_btn_{pin}_{uuid}",
+                    "availability_topic": TOPIC_BRIDGE_STATUS,
+                    "device_class": "connectivity",
+                    "payload_on": "ON",
+                    "payload_off": "OFF",
+                }
+        for topic, payload in configs.items():
+            payload["device"] = device_info
+            self.client.publish(topic, json.dumps(payload), qos=1, retain=True)
+
+
+# --- GPIO ---
+
+def setup_buttons(bridge):
+    if not GPIO_AVAILABLE or not ENABLE_BUTTONS:
+        return
+    log("Initializing buttons...")
+
+    def handler(payload):
+        def callback(btn):
+            name = BUTTON_MAP.get(btn.pin.number, f"Button {btn.pin.number}")
+            safe_id = name.lower().replace(" ", "_")
+            bridge.publish_event(f"dymo/scale/button/{safe_id}", payload)
+        return callback
+
     for pin in BUTTON_MAP:
         try:
             btn = Button(pin, pull_up=True, bounce_time=BUTTON_DEBOUNCE)
-            btn.when_pressed = on_button_press
-            btn.when_released = on_button_release
+            btn.when_pressed = handler("ON")
+            btn.when_released = handler("OFF")
             active_buttons.append(btn)
         except Exception as e:
-            print(f"Error setting up GPIO {pin}: {e}")
+            log(f"Error setting up GPIO {pin}: {e}")
+
+
+# --- SCALE STATE MACHINE ---
+
+class ScaleMonitor:
+    """Turns a stream of reports (and silences) into MQTT state."""
+
+    def __init__(self, bridge, now=time.monotonic):
+        self.bridge = bridge
+        self.now = now
+        self.online = False
+        self.last = None            # (grams, status) last published
+        self.last_unit = None
+        self.zero_motion_start = None
+
+    def go_offline(self, reason, soft=False):
+        if self.online:
+            log(f"{reason} - Status: Offline")
+        # Published unconditionally the first time so a stale retained
+        # "online" from a previous run is always corrected at start-up.
+        if self.online or self.last != "offline":
+            self.bridge.set_state(TOPIC_WEIGHT, OFFLINE_PAYLOAD)
+            self.bridge.set_state(TOPIC_SCALE_STATUS, "offline")
+        self.online = False
+        self.last = "offline"
+        self.last_unit = None
+        if not soft:
+            # Keep the idle timer through a soft-off, otherwise the next idle
+            # report would restart it and flap the scale back online.
+            self.zero_motion_start = None
+
+    def handle_report(self, data):
+        """Process one raw report. Returns False if it could not be decoded."""
+        parsed = parse_report(data)
+        if parsed is None:
+            return False
+        status, unit_code, grams = parsed
+
+        # Soft-off: the scale reports 0 g "In Motion" indefinitely once its
+        # display has gone to sleep while the USB side is still alive.
+        if grams == 0 and status == 3:
+            if self.zero_motion_start is None:
+                self.zero_motion_start = self.now()
+            if self.now() - self.zero_motion_start > DATA_TIMEOUT:
+                self.go_offline(f"Scale soft off (0g In Motion > {DATA_TIMEOUT}s)", soft=True)
+                return True
+        else:
+            self.zero_motion_start = None
+
+        if not self.online:
+            log("Scale active - Status: Online")
+            self.bridge.set_state(TOPIC_SCALE_STATUS, "online")
+            self.online = True
+
+        if (grams, status) != self.last:
+            status_text = STATUS_MAP.get(status, f"Unknown ({status})")
+            log(f"Weight: {grams}g (Status: {status_text})")
+            self.bridge.set_state(TOPIC_WEIGHT, json.dumps({"weight": grams, "status": status_text}))
+            self.last = (grams, status)
+
+        if unit_code != self.last_unit:
+            self.bridge.set_state(TOPIC_UNIT, UNIT_MAP.get(unit_code, "unknown"))
+            self.last_unit = unit_code
+        return True
+
 
 def main():
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
-    global mqtt_client, device
-    
-    print("Starting Dymo Balena Bridge...")
-    disable_usb_autosuspend()
-    mqtt_client = connect_mqtt()
-    if not mqtt_client: sys.exit(1)
-        
-    # Init Offline State
-    mqtt_client.publish(TOPIC_SCALE_STATUS, "offline", retain=True)
-    payload = {"weight": 0, "status": "Offline"}
-    mqtt_client.publish("dymo/scale/weight", json.dumps(payload), retain=True)
+    log("Starting Dymo Balena Bridge...")
+    bridge = Bridge()
+    bridge.start()
+    setup_buttons(bridge)
 
-    setup_buttons()
+    monitor = ScaleMonitor(bridge)
+    monitor.go_offline("Startup")
 
-    last_weight = -1
-    last_status = -1
-    last_unit = -1
-    scale_online = False
-    last_packet_time = 0
-    zero_motion_start = 0
+    fd = None
+    last_report = 0.0
+    scans = 0
+    bad_reports = 0
+    announced = False
 
-    scan_count = 0
-    while running:
-        if device is None:
-            if setup_scale():
-                print(f"Scale USB Found (EP: 0x{endpoint.bEndpointAddress:02x})")
-                last_packet_time = time.time()
-                scan_count = 0
-            else:
-                if scale_online:
-                     print("Scale Disconnected")
-                     payload = {"weight": 0, "status": "Offline"}
-                     mqtt_client.publish("dymo/scale/weight", json.dumps(payload), retain=True)
-                     mqtt_client.publish(TOPIC_SCALE_STATUS, "offline", retain=True)
-                     scale_online = False
-                     last_weight = -1
-                     last_status = -1
-                     last_unit = -1
-                scan_count += 1
-                if scan_count == 1 or scan_count % 300 == 0:
-                    print(f"Waiting for scale to power on...")
-                time.sleep(1)
-                continue
-
-        try:
-            data = device.read(endpoint.bEndpointAddress, 8, timeout=1000)
-
-            if len(data) > 0:
-                last_packet_time = time.time()
-
-                if len(data) >= 6:
-                    offset = 0
-                    if data[2] in [2, 3, 11, 12]: offset = 0
-                    elif data[1] in [2, 3, 11, 12]: offset = -1
-                    
-                    status = data[offset+1]
-                    unit_code = data[offset+2]
-                    scaling = data[offset+3]
-                    if scaling > 127: scaling -= 256
-                    
-                    raw_val = data[offset+4] + (data[offset+5] << 8)
-                    weight = raw_val * (10 ** scaling)
-                    
-                    # Normalization Logic
-                    # We normalize everything to Grams for consistency in Home Assistant
-                    if unit_code == 11: # Ounces
-                        weight = weight * 28.3495
-                    elif unit_code == 12: # Pounds
-                        weight = weight * 453.592
-                    elif unit_code == 3: # Kilograms
-                        weight = weight * 1000
-                    
-                    weight = round(weight, 1)
-
-                    if status == 5: weight = -abs(weight)
-                    
-                    # --- SOFT OFF DETECTION ---
-                    if weight == 0 and status == 3:
-                        if zero_motion_start == 0:
-                            zero_motion_start = time.time()
-                        
-                        if time.time() - zero_motion_start > DATA_TIMEOUT:
-                            if scale_online:
-                                print(f"Scale Soft Off (0g In Motion > {DATA_TIMEOUT}s) - Status: Offline")
-                                payload = {"weight": 0, "status": "Offline"}
-                                mqtt_client.publish("dymo/scale/weight", json.dumps(payload), retain=True)
-                                mqtt_client.publish(TOPIC_SCALE_STATUS, "offline", retain=True)
-                                scale_online = False
-                                last_weight = -1
-                                last_status = -1
-                                last_unit = -1
-                            time.sleep(0.1)
-                            continue
-                    else:
-                        zero_motion_start = 0
-
-                    if not scale_online:
-                        print("Scale Active - Status: Online")
-                        mqtt_client.publish(TOPIC_SCALE_STATUS, "online", retain=True)
-                        scale_online = True
-
-                    status_text = STATUS_MAP.get(status, f"Unknown ({status})")
-                    unit_text = UNIT_MAP.get(unit_code, "unknown")
-
-                    if weight != last_weight or status != last_status:
-                        print(f"Weight: {weight}g (Status: {status_text})")
-                        payload = {"weight": weight, "status": status_text}
-                        mqtt_client.publish("dymo/scale/weight", json.dumps(payload), retain=True)
-                        last_weight = weight
-                        last_status = status
-
-                    if unit_code != last_unit:
-                        print(f"Display Unit Changed: {unit_text}")
-                        mqtt_client.publish("dymo/scale/unit", unit_text, retain=True)
-                        last_unit = unit_code
-            
-        except usb.core.USBError as e:
-            if e.errno == 110:
+    def close():
+        nonlocal fd
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
                 pass
-            elif e.errno == 19:
-                print("Device disconnected (Error 19)")
-                device = None
-            else:
-                print(f"USB Error: {e}")
-                if device is not None:
-                    reset_usb_device(device)
-                    try:
-                        usb.util.dispose_resources(device)
-                    except Exception:
-                        pass
-                device = None
+            fd = None
 
-        if scale_online and (time.time() - last_packet_time > DATA_TIMEOUT):
-            print("Scale data timeout - Status: Offline")
-            payload = {"weight": 0, "status": "Offline"}
-            mqtt_client.publish("dymo/scale/weight", json.dumps(payload), retain=True)
-            mqtt_client.publish(TOPIC_SCALE_STATUS, "offline", retain=True)
-            scale_online = False
-            last_weight = -1
-            last_status = -1
-            last_unit = -1
-            zero_motion_start = 0
-            # Try USB device reset first, then bus reset as last resort
-            if device is not None:
-                if not reset_usb_device(device):
-                    reset_usb_bus()
-                try:
-                    usb.util.dispose_resources(device)
-                except Exception:
-                    pass
-            device = None
+    while running:
+        try:
+            if fd is None:
+                found = find_scale()
+                if found is None:
+                    monitor.go_offline("Scale disconnected")
+                    announced = False
+                    if scans % 300 == 0:
+                        log("Waiting for scale to power on...")
+                    scans += 1
+                    time.sleep(SCAN_INTERVAL)
+                    continue
+                fd = open_scale(*found)
+                if not announced:
+                    log(f"Scale found on {found[0]}")
+                    announced = True
+                last_report = time.monotonic()
+                scans = 0
 
-        time.sleep(0.1)
+            data = read_latest(fd, 1.0)
+            if data is not None:
+                last_report = time.monotonic()
+                if not monitor.handle_report(data):
+                    bad_reports += 1
+                    if bad_reports <= 5:
+                        log(f"Unrecognised report: {data.hex()}")
+            elif time.monotonic() - last_report > DATA_TIMEOUT:
+                # Silent but still enumerated: report offline and reopen.
+                monitor.go_offline("Scale data timeout")
+                close()
+                time.sleep(SCAN_INTERVAL)
+        except OSError as e:
+            # Normal when the scale powers off: the hidraw node goes away.
+            if monitor.online:
+                log(f"Scale read failed: {e}")
+            monitor.go_offline("Scale disconnected")
+            close()
+            time.sleep(SCAN_INTERVAL)
 
-    if mqtt_client:
-        mqtt_client.publish(TOPIC_BRIDGE_STATUS, "offline", retain=True)
-        mqtt_client.loop_stop()
+    close()
+    bridge.stop()
+
 
 if __name__ == "__main__":
     main()
