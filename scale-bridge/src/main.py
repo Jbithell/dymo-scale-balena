@@ -456,10 +456,12 @@ def main():
                     if bad_reports <= 5:
                         log(f"Unrecognised report: {data.hex()}")
             elif time.monotonic() - last_report > DATA_TIMEOUT:
-                # Silent but still enumerated: report offline and reopen.
+                # Silent but still enumerated: report offline and keep
+                # waiting on the same handle. Do NOT close and reopen here:
+                # every close/open stops and restarts the kernel's polling
+                # of the scale, and doing that every few seconds for days
+                # is needless churn on the Pi's fragile USB host controller.
                 monitor.go_offline("Scale data timeout")
-                close()
-                time.sleep(SCAN_INTERVAL)
         except OSError as e:
             # Normal when the scale powers off: the hidraw node goes away.
             if monitor.online:
